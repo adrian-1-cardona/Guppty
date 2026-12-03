@@ -60,12 +60,13 @@ pub fn compile(program: &Program) -> Result<RcCompiledFunction, GupError> {
     }
 
     let mut compiler = Compiler::new(globals);
-    let script = compiler.begin_function(0, None, program);
+    let script = compiler.begin_function(Some("<main>".to_string()), 0, None, program);
 
     // Pass 1: register top-level functions (same order as the tree-walking interpreter).
     for stmt in program {
         if let StmtKind::FunctionDef { name, params, body } = &stmt.kind {
-            let function = compiler.compile_function(params, body, stmt.span)?;
+            let function =
+                compiler.compile_function(Some(name.clone()), params, body, stmt.span)?;
             let constant = compiler.add_constant(Constant::Function(function));
             compiler.emit_bytes(OpCode::Closure, &[constant], stmt.span);
             compiler.define_global(name, stmt.span);
@@ -97,6 +98,7 @@ impl Compiler {
 
     fn begin_function(
         &mut self,
+        name: Option<String>,
         arity: usize,
         enclosing: Option<usize>,
         body: &[Stmt],
@@ -105,6 +107,7 @@ impl Compiler {
             .iter()
             .any(|stmt| matches!(stmt.kind, StmtKind::FunctionDef { .. }));
         let function = Rc::new(RefCell::new(CompiledFunction {
+            name,
             arity,
             chunk: Chunk::new(),
             upvalues: Vec::new(),
@@ -237,6 +240,11 @@ impl Compiler {
                 self.emit_byte(OpCode::Pop, span);
             }
             self.contexts[self.current].locals.pop();
+            self.contexts[self.current]
+                .function
+                .borrow_mut()
+                .local_names
+                .pop();
         }
     }
 
@@ -389,12 +397,13 @@ impl Compiler {
 
     fn compile_function(
         &mut self,
+        name: Option<String>,
         params: &[String],
         body: &[Stmt],
         span: Span,
     ) -> Result<RcCompiledFunction, GupError> {
         let enclosing = self.current;
-        self.begin_function(params.len(), Some(enclosing), body);
+        self.begin_function(name, params.len(), Some(enclosing), body);
 
         self.contexts[self.current].scope_depth = 1;
         for param in params {
@@ -503,7 +512,8 @@ impl Compiler {
             }
 
             StmtKind::FunctionDef { name, params, body } => {
-                let function = self.compile_function(params, body, stmt.span)?;
+                let function =
+                    self.compile_function(Some(name.clone()), params, body, stmt.span)?;
                 let constant = self.add_constant(Constant::Function(function));
                 self.emit_bytes(OpCode::Closure, &[constant], stmt.span);
                 let name_constant = self.add_string_constant(name);
@@ -608,6 +618,11 @@ impl Compiler {
                 }
                 self.emit_bytes(OpCode::MakeArray, &[items.len() as u8], expr.span);
             }
+            ExprKind::Index { collection, index } => {
+                self.compile_expression(collection)?;
+                self.compile_expression(index)?;
+                self.emit_byte(OpCode::GetIndex, expr.span);
+            }
             ExprKind::Variable(name) => {
                 self.named_variable(name, expr.span, false)?;
             }
@@ -627,6 +642,18 @@ impl Compiler {
                         self.compile_expression(arg)?;
                     }
                     self.emit_bytes(OpCode::Print, &[args.len() as u8], expr.span);
+                } else if name == "len" {
+                    if args.len() != 1 {
+                        return Err(GupError::runtime(
+                            expr.span,
+                            format!(
+                                "len() needs exactly one array, but got {} values.",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    self.compile_expression(&args[0])?;
+                    self.emit_byte(OpCode::ArrayLen, expr.span);
                 } else {
                     self.named_variable(name, expr.span, false)?;
                     for arg in args {
